@@ -51,6 +51,41 @@ object AppUpdater {
         val downloadUrl: String? = null
     )
 
+    // Centralized release hub — checked before every other source so updates
+    // keep working even if GitHub and the upstream channels are unreachable.
+    private const val HUB_PRIMARY = "https://nekoxapp.netlify.app/dl/dantotsu/latest.json"
+    private const val HUB_MIRROR = "https://n3k0-dl.netlify.app/dantotsu/latest.json"
+    private var hubApkUrl: String? = null
+    private var hubAltUrl: String? = null
+
+    @Serializable
+    data class HubManifest(
+        val version: String = "",
+        val versionCode: Long = 0,
+        val apkUrl: String? = null,
+        val url: String? = null,
+        val notes: String? = null,
+        val sha256: String? = null,
+    )
+
+    private suspend fun fetchFromHub(url: String): Pair<String, String>? {
+        return try {
+            val res = client.get(url)
+            if (res.code != 200) return null
+            val m = Mapper.json.decodeFromString<HubManifest>(res.text)
+            val v = m.version.ifEmpty { return null }
+            val newer = if (m.versionCode > 0) m.versionCode > BuildConfig.VERSION_CODE
+            else isOutdated(v, BuildConfig.VERSION_NAME)
+            if (!newer) return null
+            hubApkUrl = (m.apkUrl ?: m.url)?.takeIf { it.startsWith("https://") }
+            hubAltUrl = hubApkUrl?.replace("https://nekoxapp.netlify.app/dl/", "https://n3k0-dl.netlify.app/")
+            (m.notes ?: "") to v
+        } catch (e: Exception) {
+            Logger.log("Hub fetch failed: ${e.message}")
+            null
+        }
+    }
+
     private suspend fun fetchFromGithub(repo: String, isDebug: Boolean): Pair<String, String> {
         return if (isDebug) {
             val res = client.get("https://api.github.com/repos/$repo/releases")
@@ -257,6 +292,9 @@ object AppUpdater {
         }
     }
     private suspend fun fetchUpdateInfo(repo: String): Triple<String, String, Boolean>? {
+        hubApkUrl = null; hubAltUrl = null
+        (fetchFromHub(HUB_PRIMARY) ?: fetchFromHub(HUB_MIRROR))
+            ?.let { return Triple(it.first, it.second, true) }
         val customUpdate = fetchFromCustomUpdater()
         return if (customUpdate != null && isOutdated(customUpdate.second, BuildConfig.VERSION_NAME)) {
             Triple(customUpdate.first, customUpdate.second, true)
@@ -335,7 +373,7 @@ object AppUpdater {
 
     private suspend fun resolveApkUrl(isCustom: Boolean, repo: String, version: String): String? {
         return if (isCustom) {
-            fetchApkUrlFromCustomUpdater(UPDATER_REPO, version)
+            hubApkUrl ?: fetchApkUrlFromCustomUpdater(UPDATER_REPO, version)
                 ?: try {
                     fetchApkUrlFromGithub(repo, version)
                 } catch (e: Exception) {
