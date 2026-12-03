@@ -51,12 +51,13 @@ object AppUpdater {
         val downloadUrl: String? = null
     )
 
-    // Centralized release hub — checked before every other source so updates
-    // keep working even if GitHub and the upstream channels are unreachable.
+    // Centralized release hub — the automatic backup channel when GitHub and
+    // the upstream sources are unreachable, and a retry host for failed downloads.
     private const val HUB_PRIMARY = "https://nekoxapp.netlify.app/dl/dantotsu/latest.json"
     private const val HUB_MIRROR = "https://n3k0-dl.netlify.app/dantotsu/latest.json"
     private var hubApkUrl: String? = null
     private var hubAltUrl: String? = null
+    private var hubVersion: String? = null
 
     @Serializable
     data class HubManifest(
@@ -79,6 +80,7 @@ object AppUpdater {
             if (!newer) return null
             hubApkUrl = (m.apkUrl ?: m.url)?.takeIf { it.startsWith("https://") }
             hubAltUrl = hubApkUrl?.replace("https://nekoxapp.netlify.app/dl/", "https://n3k0-dl.netlify.app/")
+            hubVersion = v
             (m.notes ?: "") to v
         } catch (e: Exception) {
             Logger.log("Hub fetch failed: ${e.message}")
@@ -206,7 +208,7 @@ object AppUpdater {
 
 
     //Blatantly kanged from https://github.com/LagradOst/CloudStream-3/blob/master/app/src/main/java/com/lagradost/cloudstream3/utils/InAppUpdater.kt
-    private fun Activity.downloadUpdate(version: String, url: String) {
+    private fun Activity.downloadUpdate(version: String, url: String, fallbacks: List<String> = emptyList()) {
         toast(getString(R.string.downloading_update, version))
 
         val downloadManager = this.getSystemService<DownloadManager>()!!
@@ -241,6 +243,13 @@ object AppUpdater {
 
                         downloadManager.getUriForDownloadedFile(downloadId)?.let {
                             openApk(this@downloadUpdate, it)
+                        } ?: run {
+                            // Download failed — retry through the backup host.
+                            val next = fallbacks.firstOrNull()
+                            if (next != null) {
+                                toast(getString(R.string.downloading_update, version))
+                                this@downloadUpdate.downloadUpdate(version, next, fallbacks.drop(1))
+                            }
                         }
                     } catch (e: Exception) {
                         logError(e)
@@ -292,25 +301,31 @@ object AppUpdater {
         }
     }
     private suspend fun fetchUpdateInfo(repo: String): Triple<String, String, Boolean>? {
-        hubApkUrl = null; hubAltUrl = null
-        (fetchFromHub(HUB_PRIMARY) ?: fetchFromHub(HUB_MIRROR))
-            ?.let { return Triple(it.first, it.second, true) }
+        hubApkUrl = null; hubAltUrl = null; hubVersion = null
+        // Fetch the hub manifest either way — when GitHub serves the offer, the
+        // hub copy of the same release is the retry URL if its download fails.
+        val hub = fetchFromHub(HUB_PRIMARY) ?: fetchFromHub(HUB_MIRROR)
+        // GitHub releases are the primary channel: the custom updater repo
+        // first, then the app's own repo. The hub answers when both fail, and
+        // the upstream API stays the last resort.
         val customUpdate = fetchFromCustomUpdater()
-        return if (customUpdate != null && isOutdated(customUpdate.second, BuildConfig.VERSION_NAME)) {
-            Triple(customUpdate.first, customUpdate.second, true)
-        } else {
-            val originalUpdate = try {
-                fetchFromGithub(repo, BuildConfig.DEBUG)
-            } catch (e: Exception) {
-                Logger.log("Github fetch failed, trying fallback: ${e.message}")
-                try {
-                    fetchFromFallback(BuildConfig.DEBUG)
-                } catch (e: Exception) {
-                    Logger.log("Fallback fetch failed: ${e.message}")
-                    null
-                }
-            } ?: return null
-            Triple(originalUpdate.first, originalUpdate.second, false)
+        if (customUpdate != null && isOutdated(customUpdate.second, BuildConfig.VERSION_NAME)) {
+            return Triple(customUpdate.first, customUpdate.second, true)
+        }
+        val originalUpdate = try {
+            fetchFromGithub(repo, BuildConfig.DEBUG)
+        } catch (e: Exception) {
+            Logger.log("Github fetch failed, trying fallback: ${e.message}")
+            null
+        }
+        if (originalUpdate != null) return Triple(originalUpdate.first, originalUpdate.second, false)
+        hub?.let { return Triple(it.first, it.second, true) }
+        return try {
+            val fb = fetchFromFallback(BuildConfig.DEBUG)
+            Triple(fb.first, fb.second, false)
+        } catch (e: Exception) {
+            Logger.log("Fallback fetch failed: ${e.message}")
+            null
         }
     }
 
@@ -352,7 +367,8 @@ object AppUpdater {
                         try {
                             val apkUrl = resolveApkUrl(isCustom, repo, version)
                             if (apkUrl != null) {
-                                activity.downloadUpdate(version, apkUrl)
+                                val hubFallback = hubAltUrl?.takeIf { hubVersion == version }
+                                activity.downloadUpdate(version, apkUrl, listOfNotNull(hubFallback).filter { it != apkUrl })
                             } else {
                                 val targetRepo = if (isCustom) UPDATER_REPO else repo
                                 openLinkInBrowser("https://github.com/$targetRepo/releases/tag/v$version")
@@ -372,8 +388,10 @@ object AppUpdater {
     }
 
     private suspend fun resolveApkUrl(isCustom: Boolean, repo: String, version: String): String? {
+        // The hub copy only substitutes when it hosts the same release.
+        val hubMatch = hubApkUrl?.takeIf { hubVersion == version }
         return if (isCustom) {
-            hubApkUrl ?: fetchApkUrlFromCustomUpdater(UPDATER_REPO, version)
+            hubMatch ?: fetchApkUrlFromCustomUpdater(UPDATER_REPO, version)
                 ?: try {
                     fetchApkUrlFromGithub(repo, version)
                 } catch (e: Exception) {
@@ -384,12 +402,12 @@ object AppUpdater {
                 fetchApkUrlFromGithub(repo, version)
             } catch (e: Exception) {
                 Logger.log("Github APK fetch failed, trying fallback: ${e.message}")
-                try {
-                    fetchApkUrlFromFallback(version, BuildConfig.DEBUG)
-                } catch (e: Exception) {
-                    Logger.log("Fallback APK fetch failed: ${e.message}")
-                    null
-                }
+                null
+            } ?: hubMatch ?: try {
+                fetchApkUrlFromFallback(version, BuildConfig.DEBUG)
+            } catch (e: Exception) {
+                Logger.log("Fallback APK fetch failed: ${e.message}")
+                null
             }
         }
     }
