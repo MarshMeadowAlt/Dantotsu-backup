@@ -2,10 +2,6 @@
 
 ---
 
-> **Backup/clone of [MarshMeadow/Dantotsu](https://github.com/MarshMeadow/Dantotsu)** — mirrored copy for archival; development happens on the original repo.
-
----
-
 <div align="center">
   <img src="https://files.catbox.moe/s3mwfr.png" alt="Dantotsu Banner" width="830">
 
